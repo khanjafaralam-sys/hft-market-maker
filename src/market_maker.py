@@ -1,95 +1,62 @@
-import polars as pl
+"""Avellaneda-Stoikov style quoting on volume bars.
+
+Timing is the whole point here. Quotes for bar t are set from the close of bar t-1.
+They fill only if the market then trades strictly through them during bar t.
+"""
+from dataclasses import dataclass
+
 import numpy as np
-from sklearn.linear_model import Ridge
-import os
 
-# Configuration
-PROCESSED_DIR = "data/processed"
-SYMBOL = "BTCUSDT"
 
-# Avellaneda-Stoikov & Alpha Parameters
-RISK_AVERSION = 0.1       # How much we penalize holding inventory
-SPREAD_HALF = 0.5         # How far away from the reservation price we place our quotes
-ALPHA_SCALAR = 2.0        # How heavily we trust our ML prediction
-MAX_INVENTORY = 10        # Maximum BTC exposure we will allow
+@dataclass(frozen=True)
+class Params:
+    risk_aversion: float   # how hard quotes lean against inventory, in units of volatility
+    half_spread: float     # quote distance, in units of volatility
+    alpha_weight: float    # trust in the order flow signal, 0 switches it off
 
-def run_market_maker():
-    print("Loading data & retraining Alpha Model...")
-    file_pattern = f"{PROCESSED_DIR}/{SYMBOL}_features_*.parquet"
-    df = pl.read_parquet(file_pattern).sort(["open_time"])
-    
-    # Feature Engineering (Same as before)
-    df = df.with_columns([
-        (pl.col("close").shift(-1) - pl.col("close")).alias("target_return"),
-        pl.col("order_flow_imbalance").shift(1).alias("ofi_lag_1"),
-        pl.col("order_flow_imbalance").shift(2).alias("ofi_lag_2"),
-        pl.col("trade_count").alias("volatility_proxy")
-    ]).drop_nulls()
 
-    # Train / Test Split
-    train_size = int(df.height * 0.8)
-    train_df = df.slice(0, train_size)
-    test_df = df.slice(train_size, df.height - train_size)
-    
-    features = ["order_flow_imbalance", "ofi_lag_1", "ofi_lag_2", "volatility_proxy"]
-    
-    # Train Model
-    X_train = train_df.select(features).to_numpy()
-    y_train = train_df.select("target_return").to_numpy().ravel()
-    model = Ridge(alpha=1.0).fit(X_train, y_train)
+@dataclass(frozen=True)
+class Result:
+    equity: np.ndarray     # dollars after each bar, marked at the close
+    volume: float          # dollars traded through our quotes
+    fills: int
+    inventory: np.ndarray
 
-    # Get Predictions for Test Set
-    X_test = test_df.select(features).to_numpy()
-    test_df = test_df.with_columns(
-        pl.Series(name="alpha_prediction", values=model.predict(X_test))
-    )
+    @property
+    def pnl(self) -> float:
+        return float(self.equity[-1])
 
-    print("\nStarting High-Frequency Backtest (Out-of-Sample)...")
-    
-    # Simulation Variables
-    inventory = 0.0
-    cash = 0.0
-    pnl_history = []
-    
-    # Convert Polars DataFrame to dicts for fast iteration
-    test_rows = test_df.to_dicts()
 
-    for row in test_rows:
-        mid_price = row["open"]
-        high_price = row["high"]
-        low_price = row["low"]
-        alpha = row["alpha_prediction"] * ALPHA_SCALAR
-        
-        # 1. Avellaneda-Stoikov Reservation Price
-        reservation_price = mid_price - (inventory * RISK_AVERSION) + alpha
-        
-        # 2. Set Optimal Quotes
-        our_bid = reservation_price - SPREAD_HALF
-        our_ask = reservation_price + SPREAD_HALF
-        
-        # 3. Simulate Execution (Did the market cross our quotes?)
-        # If the actual market low went lower than our bid, our bid got filled.
-        if low_price < our_bid and inventory < MAX_INVENTORY:
-            cash -= our_bid  # We spent cash
-            inventory += 1.0 # We gained 1 BTC
-            
-        # If the actual market high went higher than our ask, our ask got filled.
-        if high_price > our_ask and inventory > -MAX_INVENTORY:
-            cash += our_ask  # We gained cash
-            inventory -= 1.0 # We lost 1 BTC
-            
-        # 4. Mark to Market PnL
-        current_pnl = cash + (inventory * mid_price)
-        pnl_history.append(current_pnl)
+def volatility(close: np.ndarray, span: int = 100) -> np.ndarray:
+    """Exponentially weighted bar volatility, known at each close."""
+    r2 = np.concatenate([[0.0], np.diff(np.log(close))]) ** 2
+    out, v, a = np.empty(len(r2)), 0.0, 2 / (span + 1)
+    v = float(r2[1]) if len(r2) > 1 else 0.0      # start from the first return, not from future ones
+    for i, x in enumerate(r2):
+        v = (1 - a) * v + a * x if i > 1 else v
+        out[i] = v
+    return np.sqrt(out)
 
-    # 5. Output Results
-    total_trades = len(pnl_history)
-    final_pnl = pnl_history[-1]
-    
-    print("\n--- HFT EXECUTION REPORT ---")
-    print(f"Simulation Steps: {total_trades}")
-    print(f"Final Inventory: {inventory} BTC")
-    print(f"Net Profit (Simulated): ${final_pnl:.2f}")
 
-if __name__ == "__main__":
-    run_market_maker()
+def simulate(high, low, close, alpha_bp, p: Params, fee_bp: float = 0.0,
+             size: float = 0.1, max_inventory: float = 1.0) -> Result:
+    """alpha_bp[t] is the forecast for bar t+1, made at the close of bar t."""
+    vol = volatility(close)
+    cash = inv = volume = 0.0
+    fills = 0
+    fee = fee_bp / 1e4
+    n = len(close)
+    equity, held = np.zeros(n), np.zeros(n)
+    for t in range(1, n):
+        ref, v = close[t - 1], vol[t - 1]
+        centre = ref * (1 + p.alpha_weight * alpha_bp[t - 1] / 1e4 - p.risk_aversion * v * inv / max_inventory)
+        bid = min(centre * (1 - p.half_spread * v), ref)      # post-only: never cross the last price
+        ask = max(centre * (1 + p.half_spread * v), ref)
+        buy = low[t] < bid and inv + size <= max_inventory + 1e-9
+        sell = high[t] > ask and inv - size >= -max_inventory - 1e-9
+        if buy:
+            cash -= bid * size * (1 + fee); inv += size; volume += bid * size; fills += 1
+        if sell:
+            cash += ask * size * (1 - fee); inv -= size; volume += ask * size; fills += 1
+        equity[t], held[t] = cash + inv * close[t], inv
+    return Result(equity, volume, fills, held)

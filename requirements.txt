@@ -1,0 +1,7 @@
+aiohttp
+matplotlib
+numpy
+polars
+pyarrow
+pytest
+scikit-learn
