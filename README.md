@@ -45,7 +45,7 @@ The tests check that changing the future never changes the past, that a bar's ow
 
 ```
 pip install -r requirements.txt
-python run.py            # downloads about 400 MB the first time
+python run.py            # downloads a few hundred MB the first time
 python -m pytest
 ```
 
